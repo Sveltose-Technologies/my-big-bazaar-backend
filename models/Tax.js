@@ -12,11 +12,30 @@ const TaxSchema = new mongoose.Schema(
       required: [true, 'Tax name is required'],
       trim: true
     },
+    name: {
+      type: String,
+      trim: true
+    },
     taxPercentage: {
       type: Number,
       required: [true, 'Tax percentage is required'],
       min: [0, 'Tax percentage cannot be negative'],
       max: [100, 'Tax percentage cannot exceed 100']
+    },
+    value: {
+      type: Number
+    },
+    type: {
+      type: String,
+      default: 'GST'
+    },
+    category: {
+      type: String,
+      default: 'both'
+    },
+    code: {
+      type: String,
+      default: ''
     },
     isActive: {
       type: Boolean,

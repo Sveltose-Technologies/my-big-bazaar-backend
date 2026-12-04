@@ -64,6 +64,20 @@ const ServiceSchema = new mongoose.Schema(
       min: [0, 'Base price must be positive'],
       index: true
     },
+    currency: {
+      type: String,
+      enum: {
+        values: ['INR', 'USD'],
+        message: 'Currency must be either INR or USD'
+      },
+      default: 'INR',
+      trim: true
+    },
+    duration: {
+      hours: { type: Number, default: 1, min: 0 },
+      minutes: { type: Number, default: 0, min: 0, max: 59 },
+      totalMinutes: { type: Number, default: 60, min: 1 }
+    },
     packages: [ServicePackageSchema],
     variants: [ServicePackageSchema],
     images: {
@@ -115,6 +129,24 @@ const ServiceSchema = new mongoose.Schema(
     collection: 'Service'
   }
 );
+
+ServiceSchema.pre('validate', function () {
+  if (this.duration) {
+    const hours = Math.max(0, parseInt(this.duration.hours, 10) || 0);
+    const minutes = Math.max(0, Math.min(59, parseInt(this.duration.minutes, 10) || 0));
+    const totalMinutes = (hours * 60) + minutes;
+    this.duration.hours = hours;
+    this.duration.minutes = minutes;
+    this.duration.totalMinutes = Math.max(1, totalMinutes);
+
+    const parts = [];
+    if (hours > 0) parts.push(`${hours} ${hours === 1 ? 'Hour' : 'Hours'}`);
+    if (minutes > 0) parts.push(`${minutes} ${minutes === 1 ? 'Minute' : 'Minutes'}`);
+    if (parts.length > 0) {
+      this.timeEstimate = parts.join(' ');
+    }
+  }
+});
 
 ServiceSchema.index({
   title: 'text',

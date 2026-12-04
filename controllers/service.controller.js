@@ -11,6 +11,12 @@ import User from '../models/User.js';
 import KYC from '../models/KYC.js';
 import { ApiError, asyncHandler } from '../middleware/error.middleware.js';
 import { KycStatus } from '../config/constants.js';
+import {
+  validateCurrency,
+  validateServiceDuration,
+  validateAndNormalizeWeeklySchedule,
+  generateRoutineSummary
+} from '../services/scheduleValidator.js';
 
 function getPagination(query = {}) {
   const page = Math.max(1, parseInt(query.page, 10) || 1);
@@ -91,6 +97,8 @@ export const getServices = asyncHandler(async (req, res) => {
     id: s._id,
     name: s.title,
     price: s.basePrice,
+    currency: s.currency || 'INR',
+    duration: s.duration || { hours: 1, minutes: 0, totalMinutes: 60 },
     serviceCategory: s.categoryId || s.category,
     serviceSubCategory: s.subCategoryId || s.subcategory
   }));
@@ -117,11 +125,36 @@ export const getServiceById = asyncHandler(async (req, res) => {
     throw new ApiError(404, 'Service not found');
   }
 
+  const providerUserId = service.providerId?._id || service.providerId;
+  const providerProfile = providerUserId
+    ? await ProviderProfile.findOne({ userId: providerUserId }).lean()
+    : null;
+
+  const routineSummary = providerProfile?.weeklySchedule
+    ? generateRoutineSummary(providerProfile.weeklySchedule)
+    : '';
+
+  const serviceObj = service.toObject();
+  const enriched = {
+    ...serviceObj,
+    id: serviceObj._id,
+    name: serviceObj.title,
+    price: serviceObj.basePrice,
+    currency: serviceObj.currency || 'INR',
+    duration: serviceObj.duration || { hours: 1, minutes: 0, totalMinutes: 60 },
+    providerAvailability: providerProfile ? {
+      weeklySchedule: providerProfile.weeklySchedule || [],
+      sameTimeForAllDays: Boolean(providerProfile.sameTimeForAllDays),
+      timezone: providerProfile.timezone || 'Asia/Kolkata',
+      routineSummary
+    } : null
+  };
+
   res.status(200).json({
     status: true,
     success: true,
-    data: service,
-    service
+    data: enriched,
+    service: enriched
   });
 });
 
@@ -145,10 +178,13 @@ export const createService = asyncHandler(async (req, res) => {
     subCategoryId,
     basePrice,
     price,
+    currency,
     packages,
     variants,
     timeEstimate,
     duration,
+    hours,
+    minutes,
     location,
     city,
     serviceAreas,
@@ -156,11 +192,25 @@ export const createService = asyncHandler(async (req, res) => {
     seller,
     createdBy,
     adminId,
-    providerId: bodyProviderId
+    providerId: bodyProviderId,
+    weeklySchedule,
+    schedule,
+    sameTimeForAllDays,
+    timezone
   } = req.body;
 
   const serviceTitle = (title || name || serviceName || '').trim();
   const cost = basePrice !== undefined ? Number(basePrice) : (price !== undefined ? Number(price) : undefined);
+
+  // Validate Currency
+  const validatedCurrency = validateCurrency(currency || req.body.currency);
+
+  // Validate Service Duration (hours and minutes)
+  let durationInput = duration || req.body.duration;
+  if (!durationInput && (hours !== undefined || minutes !== undefined)) {
+    durationInput = { hours, minutes };
+  }
+  const validatedDuration = validateServiceDuration(durationInput);
 
   // Resolve category (accepts name OR ServiceCategory ObjectId via category / serviceCategory / categoryId)
   let resolvedCategoryName = (category || categoryName || '').trim();
@@ -207,18 +257,61 @@ export const createService = asyncHandler(async (req, res) => {
     parsedPackages = typeof rawPackages === 'string' ? JSON.parse(rawPackages) : rawPackages;
   }
 
-  // Resolve Provider ID
-  let resolvedProviderId = req.user?._id || null;
-  if (!resolvedProviderId) {
+  // Multi-user security: Provider identity resolution & RBAC validation
+  let resolvedProviderId = null;
+  if (req.user) {
+    const userRole = (req.user.role || '').toLowerCase();
+    const isAdmin = ['admin', 'super_admin'].includes(userRole);
+    const isProvider = userRole === 'provider' || (Array.isArray(req.user.userTypes) && req.user.userTypes.includes('provider'));
+    if (!isAdmin && !isProvider) {
+      throw ApiError.forbidden('Only service providers and administrators can create services');
+    }
+    resolvedProviderId = req.user._id;
+  } else {
     const candidate = bodyProviderId || seller || createdBy || adminId;
     if (candidate && mongoose.Types.ObjectId.isValid(candidate) && String(candidate).length === 24) {
       resolvedProviderId = new mongoose.Types.ObjectId(candidate);
+    } else {
+      const fallbackUser = await User.findOne({ role: { $in: ['provider', 'admin'] } }).select('_id fullName').lean()
+        || await User.findOne().select('_id fullName').lean();
+      resolvedProviderId = fallbackUser?._id || new mongoose.Types.ObjectId();
     }
   }
-  if (!resolvedProviderId) {
-    const fallbackUser = await User.findOne({ role: { $in: ['provider', 'admin'] } }).select('_id fullName').lean()
-      || await User.findOne().select('_id fullName').lean();
-    resolvedProviderId = fallbackUser?._id || new mongoose.Types.ObjectId();
+
+  // Handle Provider Weekly Working Schedule if provided
+  let providerAvailabilityData = null;
+  const rawSchedule = weeklySchedule || schedule;
+  if (rawSchedule) {
+    const parsedSchedule = typeof rawSchedule === 'string' ? JSON.parse(rawSchedule) : rawSchedule;
+    const normalizedSchedule = validateAndNormalizeWeeklySchedule(parsedSchedule);
+    let profile = await ProviderProfile.findOne({ userId: resolvedProviderId });
+    if (!profile) {
+      profile = new ProviderProfile({ userId: resolvedProviderId });
+    }
+    profile.weeklySchedule = normalizedSchedule;
+    if (sameTimeForAllDays !== undefined) {
+      profile.sameTimeForAllDays = Boolean(sameTimeForAllDays);
+    }
+    if (timezone) {
+      profile.timezone = String(timezone).trim();
+    }
+    await profile.save();
+    providerAvailabilityData = {
+      weeklySchedule: profile.weeklySchedule,
+      sameTimeForAllDays: profile.sameTimeForAllDays,
+      timezone: profile.timezone,
+      routineSummary: generateRoutineSummary(profile.weeklySchedule)
+    };
+  } else {
+    const existingProfile = await ProviderProfile.findOne({ userId: resolvedProviderId }).lean();
+    if (existingProfile) {
+      providerAvailabilityData = {
+        weeklySchedule: existingProfile.weeklySchedule || [],
+        sameTimeForAllDays: Boolean(existingProfile.sameTimeForAllDays),
+        timezone: existingProfile.timezone || 'Asia/Kolkata',
+        routineSummary: generateRoutineSummary(existingProfile.weeklySchedule || [])
+      };
+    }
   }
 
   const resolvedSubCatId = (subCategoryId || serviceSubCategory) && mongoose.Types.ObjectId.isValid(subCategoryId || serviceSubCategory)
@@ -237,27 +330,35 @@ export const createService = asyncHandler(async (req, res) => {
     categoryId: resolvedCategoryId,
     subCategoryId: resolvedSubCatId,
     basePrice: cost,
+    currency: validatedCurrency,
+    duration: validatedDuration,
     packages: parsedPackages,
     variants: parsedPackages,
     images: uploadedImages,
-    timeEstimate: timeEstimate || (duration ? `${duration} mins` : '1-2 hours'),
+    timeEstimate: timeEstimate || `${validatedDuration.hours > 0 ? `${validatedDuration.hours} Hours ` : ''}${validatedDuration.minutes} Minutes`.trim(),
     location: location || city || 'Indore',
     serviceAreas: serviceAreas
       ? (Array.isArray(serviceAreas) ? serviceAreas : String(serviceAreas).split(',').map((s) => s.trim()).filter(Boolean))
       : ['Indore', 'Bhopal', 'Mumbai']
   });
 
+  const serviceObj = service.toObject();
+  const responseData = {
+    ...serviceObj,
+    id: serviceObj._id,
+    name: serviceObj.title,
+    price: serviceObj.basePrice,
+    currency: serviceObj.currency,
+    duration: serviceObj.duration,
+    providerAvailability: providerAvailabilityData
+  };
+
   res.status(201).json({
     status: true,
     success: true,
     message: 'Service created successfully',
-    data: {
-      ...service.toObject(),
-      id: service._id,
-      name: service.title,
-      price: service.basePrice
-    },
-    service
+    data: responseData,
+    service: responseData
   });
 });
 
@@ -273,11 +374,42 @@ export const updateService = asyncHandler(async (req, res) => {
     throw new ApiError(404, 'Service not found');
   }
 
+  // Multi-user security: Validate resource ownership
+  if (req.user) {
+    const userRole = (req.user.role || '').toLowerCase();
+    const isAdmin = ['admin', 'super_admin'].includes(userRole);
+    const isOwner = service.providerId && service.providerId.toString() === req.user._id.toString();
+    if (!isAdmin && !isOwner) {
+      throw ApiError.forbidden('You are not authorized to modify this service');
+    }
+  }
+
   const updates = { ...req.body };
   if (updates.name && !updates.title) updates.title = updates.name;
   if (updates.serviceName && !updates.title) updates.title = updates.serviceName;
   if (updates.price !== undefined && updates.basePrice === undefined) updates.basePrice = Number(updates.price);
   if (updates.basePrice !== undefined) updates.basePrice = Number(updates.basePrice);
+
+  // Currency partial update - preserve duration
+  if (updates.currency !== undefined) {
+    service.currency = validateCurrency(updates.currency);
+    delete updates.currency;
+  }
+
+  // Duration partial update - preserve currency
+  if (updates.duration !== undefined || updates.hours !== undefined || updates.minutes !== undefined) {
+    const existing = service.duration || { hours: 1, minutes: 0 };
+    let nextHours = updates.hours !== undefined
+      ? updates.hours
+      : (updates.duration?.hours !== undefined ? updates.duration.hours : existing.hours);
+    let nextMins = updates.minutes !== undefined
+      ? updates.minutes
+      : (updates.duration?.minutes !== undefined ? updates.duration.minutes : existing.minutes);
+    service.duration = validateServiceDuration({ hours: nextHours, minutes: nextMins });
+    delete updates.duration;
+    delete updates.hours;
+    delete updates.minutes;
+  }
 
   if (updates.serviceCategory && !updates.category) {
     if (mongoose.Types.ObjectId.isValid(updates.serviceCategory) && String(updates.serviceCategory).length === 24) {
@@ -295,15 +427,66 @@ export const updateService = asyncHandler(async (req, res) => {
     updates.images = [`/uploads/${req.file.filename}`];
   }
 
+  // Weekly Schedule update if passed with service update
+  let providerAvailabilityData = null;
+  const rawSchedule = updates.weeklySchedule || updates.schedule;
+  if (rawSchedule) {
+    const parsedSchedule = typeof rawSchedule === 'string' ? JSON.parse(rawSchedule) : rawSchedule;
+    const normalizedSchedule = validateAndNormalizeWeeklySchedule(parsedSchedule);
+    let profile = await ProviderProfile.findOne({ userId: service.providerId });
+    if (!profile) {
+      profile = new ProviderProfile({ userId: service.providerId });
+    }
+    profile.weeklySchedule = normalizedSchedule;
+    if (updates.sameTimeForAllDays !== undefined) {
+      profile.sameTimeForAllDays = Boolean(updates.sameTimeForAllDays);
+    }
+    if (updates.timezone) {
+      profile.timezone = String(updates.timezone).trim();
+    }
+    await profile.save();
+    providerAvailabilityData = {
+      weeklySchedule: profile.weeklySchedule,
+      sameTimeForAllDays: profile.sameTimeForAllDays,
+      timezone: profile.timezone,
+      routineSummary: generateRoutineSummary(profile.weeklySchedule)
+    };
+    delete updates.weeklySchedule;
+    delete updates.schedule;
+    delete updates.sameTimeForAllDays;
+    delete updates.timezone;
+  } else {
+    const existingProfile = await ProviderProfile.findOne({ userId: service.providerId }).lean();
+    if (existingProfile) {
+      providerAvailabilityData = {
+        weeklySchedule: existingProfile.weeklySchedule || [],
+        sameTimeForAllDays: Boolean(existingProfile.sameTimeForAllDays),
+        timezone: existingProfile.timezone || 'Asia/Kolkata',
+        routineSummary: generateRoutineSummary(existingProfile.weeklySchedule || [])
+      };
+    }
+  }
+
   Object.assign(service, updates);
   await service.save();
+
+  const serviceObj = service.toObject();
+  const responseData = {
+    ...serviceObj,
+    id: serviceObj._id,
+    name: serviceObj.title,
+    price: serviceObj.basePrice,
+    currency: serviceObj.currency,
+    duration: serviceObj.duration,
+    providerAvailability: providerAvailabilityData
+  };
 
   res.status(200).json({
     status: true,
     success: true,
     message: 'Service updated successfully',
-    data: service,
-    service
+    data: responseData,
+    service: responseData
   });
 });
 
@@ -317,6 +500,16 @@ export const deleteService = asyncHandler(async (req, res) => {
 
   if (!service) {
     throw new ApiError(404, 'Service not found');
+  }
+
+  // Multi-user security: Validate resource ownership
+  if (req.user) {
+    const userRole = (req.user.role || '').toLowerCase();
+    const isAdmin = ['admin', 'super_admin'].includes(userRole);
+    const isOwner = service.providerId && service.providerId.toString() === req.user._id.toString();
+    if (!isAdmin && !isOwner) {
+      throw ApiError.forbidden('You are not authorized to delete this service');
+    }
   }
 
   await service.deleteOne();

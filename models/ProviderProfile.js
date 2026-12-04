@@ -18,6 +18,17 @@ const KycDocumentSchema = new mongoose.Schema({
   verifiedAt: { type: Date, default: null }
 }, { _id: true });
 
+export const DayScheduleSchema = new mongoose.Schema({
+  day: {
+    type: String,
+    enum: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'],
+    required: true
+  },
+  isWorking: { type: Boolean, default: true },
+  startTime: { type: String, default: null },
+  endTime: { type: String, default: null }
+}, { _id: false });
+
 const ProviderProfileSchema = new mongoose.Schema(
   {
     userId: {
@@ -69,6 +80,30 @@ const ProviderProfileSchema = new mongoose.Schema(
         type: [String],
         default: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
       }
+    },
+    weeklySchedule: {
+      type: [DayScheduleSchema],
+      default: () => [
+        { day: 'Monday', isWorking: true, startTime: '10:00', endTime: '17:00' },
+        { day: 'Tuesday', isWorking: true, startTime: '10:00', endTime: '17:00' },
+        { day: 'Wednesday', isWorking: true, startTime: '10:00', endTime: '17:00' },
+        { day: 'Thursday', isWorking: true, startTime: '10:00', endTime: '17:00' },
+        { day: 'Friday', isWorking: true, startTime: '10:00', endTime: '17:00' },
+        { day: 'Saturday', isWorking: false, startTime: null, endTime: null },
+        { day: 'Sunday', isWorking: false, startTime: null, endTime: null }
+      ]
+    },
+    sameTimeForAllDays: {
+      type: Boolean,
+      default: false
+    },
+    commonHours: {
+      startTime: { type: String, default: '10:00' },
+      endTime: { type: String, default: '17:00' }
+    },
+    timezone: {
+      type: String,
+      default: 'Asia/Kolkata'
     },
     isAvailable: {
       type: Boolean,

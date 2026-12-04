@@ -73,6 +73,11 @@ const BookingSchema = new mongoose.Schema(
       required: true,
       min: 0
     },
+    currency: {
+      type: String,
+      enum: ['INR', 'USD'],
+      default: 'INR'
+    },
     discount: {
       type: Number,
       default: 0

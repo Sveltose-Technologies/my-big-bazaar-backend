@@ -623,22 +623,41 @@ export const legacyGetTaxes = asyncHandler(async (req, res) => {
 });
 
 export const legacyCreateTax = asyncHandler(async (req, res) => {
-  const { name, code, type, value } = req.body;
-  if (!name || value === undefined) throw ApiError.badRequest('Tax name and value are required');
+  const { name, code, type, value, taxName, taxValue, taxPercentage, rate } = req.body;
+  const resolvedName = (name || taxName || '').trim();
+  const rawVal = value !== undefined ? value : (taxPercentage !== undefined ? taxPercentage : (taxValue !== undefined ? taxValue : rate));
 
+  if (!resolvedName || rawVal === undefined || isNaN(parseFloat(rawVal))) {
+    throw ApiError.badRequest('Tax name and value are required');
+  }
+
+  const numericVal = parseFloat(rawVal);
   const tax = await Tax.create({
-    name: name.trim(),
-    code: (code || name.substring(0, 6)).toUpperCase().trim(),
-    type: type || 'percentage',
-    value: parseFloat(value),
-    isActive: true
+    taxName: resolvedName,
+    taxPercentage: numericVal,
+    name: resolvedName,
+    code: (code || resolvedName.substring(0, 6)).toUpperCase().trim(),
+    type: type || 'GST',
+    value: numericVal,
+    isActive: req.body.isActive !== false
   });
 
   res.status(201).json({ status: true, message: 'Tax created', tax, data: tax });
 });
 
 export const legacyUpdateTax = asyncHandler(async (req, res) => {
-  const tax = await Tax.findByIdAndUpdate(req.params.id, req.body, { new: true });
+  const { name, code, type, value, taxName, taxValue, taxPercentage, rate } = req.body;
+  const updates = { ...req.body };
+  if (name || taxName) {
+    updates.name = (name || taxName).trim();
+    updates.taxName = (name || taxName).trim();
+  }
+  const rawVal = value !== undefined ? value : (taxPercentage !== undefined ? taxPercentage : (taxValue !== undefined ? taxValue : rate));
+  if (rawVal !== undefined && !isNaN(parseFloat(rawVal))) {
+    updates.value = parseFloat(rawVal);
+    updates.taxPercentage = parseFloat(rawVal);
+  }
+  const tax = await Tax.findByIdAndUpdate(req.params.id, updates, { new: true });
   if (!tax) throw ApiError.notFound('Tax not found');
   res.status(200).json({ status: true, message: 'Tax updated', tax, data: tax });
 });

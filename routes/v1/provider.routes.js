@@ -12,6 +12,10 @@ import { optionalAuth } from '../../middleware/auth.middleware.js';
 import { upload } from '../../middleware/upload.middleware.js';
 import { asyncHandler, ApiError } from '../../middleware/error.middleware.js';
 import { storageProvider } from '../../providers/storage/index.js';
+import {
+  validateAndNormalizeWeeklySchedule,
+  generateRoutineSummary
+} from '../../services/scheduleValidator.js';
 
 const router = Router();
 
@@ -65,7 +69,9 @@ router.get('/profile', asyncHandler(async (req, res) => {
   const userId = req.user?._id || req.query.userId;
   if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
     const first = await ProviderProfile.findOne().populate('userId', 'fullName phoneNumber email avatar isVerified');
-    return res.status(200).json({ status: true, success: true, data: first });
+    const routineSummary = first?.weeklySchedule ? generateRoutineSummary(first.weeklySchedule) : '';
+    const dataObj = first ? { ...first.toObject(), routineSummary } : null;
+    return res.status(200).json({ status: true, success: true, data: dataObj });
   }
 
   let profile = await ProviderProfile.findOne({ userId })
@@ -80,7 +86,45 @@ router.get('/profile', asyncHandler(async (req, res) => {
     });
   }
 
-  res.status(200).json({ status: true, success: true, data: profile });
+  const routineSummary = profile?.weeklySchedule ? generateRoutineSummary(profile.weeklySchedule) : '';
+  const dataObj = { ...profile.toObject(), routineSummary };
+
+  res.status(200).json({ status: true, success: true, data: dataObj });
+}));
+
+// GET /api/v1/providers/availability - Fetch weekly schedule and routine
+router.get('/availability', asyncHandler(async (req, res) => {
+  const userId = req.user?._id || req.query.userId || req.query.providerId;
+  let profile = null;
+
+  if (userId && mongoose.Types.ObjectId.isValid(userId)) {
+    profile = await ProviderProfile.findOne({
+      $or: [{ userId }, { _id: userId }]
+    });
+  }
+
+  if (!profile) {
+    profile = await ProviderProfile.findOne();
+  }
+
+  if (!profile) {
+    throw ApiError.notFound('Provider profile not found');
+  }
+
+  const routineSummary = profile.weeklySchedule ? generateRoutineSummary(profile.weeklySchedule) : '';
+
+  res.status(200).json({
+    status: true,
+    success: true,
+    data: {
+      providerId: profile.userId,
+      isAvailable: profile.isAvailable,
+      sameTimeForAllDays: Boolean(profile.sameTimeForAllDays),
+      timezone: profile.timezone || 'Asia/Kolkata',
+      weeklySchedule: profile.weeklySchedule || [],
+      routineSummary
+    }
+  });
 }));
 
 const upsertProviderProfileHandler = asyncHandler(async (req, res) => {
@@ -94,13 +138,30 @@ const upsertProviderProfileHandler = asyncHandler(async (req, res) => {
     serviceAreas,
     serviceCategories,
     workingHours,
+    weeklySchedule,
+    schedule,
+    sameTimeForAllDays,
+    timezone,
     isAvailable,
     isOnline,
     category,
     city
   } = req.body;
 
-  let resolvedUserId = req.user?._id || (bodyUserId && mongoose.Types.ObjectId.isValid(bodyUserId) ? bodyUserId : null);
+  // Multi-user data isolation: derive from verified JWT
+  let resolvedUserId = null;
+  if (req.user) {
+    const userRole = (req.user.role || '').toLowerCase();
+    const isAdmin = ['admin', 'super_admin'].includes(userRole);
+    const isProvider = userRole === 'provider' || (Array.isArray(req.user.userTypes) && req.user.userTypes.includes('provider'));
+    if (!isAdmin && !isProvider) {
+      throw ApiError.forbidden('Only service providers can manage availability profiles');
+    }
+    resolvedUserId = req.user._id;
+  } else {
+    resolvedUserId = bodyUserId && mongoose.Types.ObjectId.isValid(bodyUserId) ? bodyUserId : null;
+  }
+
   if (!resolvedUserId) {
     const fallbackUser = await User.findOne({ role: 'provider' }) || await User.findOne();
     resolvedUserId = fallbackUser?._id || new mongoose.Types.ObjectId();
@@ -126,6 +187,20 @@ const upsertProviderProfileHandler = asyncHandler(async (req, res) => {
     profile.serviceCategories = serviceCategories.filter((id) => mongoose.Types.ObjectId.isValid(id));
   }
   if (workingHours !== undefined) profile.workingHours = workingHours;
+
+  // Handle Weekly Schedule update
+  const rawSchedule = weeklySchedule || schedule;
+  if (rawSchedule) {
+    const parsedSchedule = typeof rawSchedule === 'string' ? JSON.parse(rawSchedule) : rawSchedule;
+    profile.weeklySchedule = validateAndNormalizeWeeklySchedule(parsedSchedule);
+  }
+  if (sameTimeForAllDays !== undefined) {
+    profile.sameTimeForAllDays = Boolean(sameTimeForAllDays);
+  }
+  if (timezone) {
+    profile.timezone = String(timezone).trim();
+  }
+
   if (isAvailable !== undefined || isOnline !== undefined) {
     profile.isAvailable = Boolean(isAvailable ?? isOnline);
   }
@@ -135,12 +210,18 @@ const upsertProviderProfileHandler = asyncHandler(async (req, res) => {
 
   await profile.save();
 
+  const routineSummary = profile.weeklySchedule ? generateRoutineSummary(profile.weeklySchedule) : '';
+  const responseData = {
+    ...profile.toObject(),
+    routineSummary
+  };
+
   res.status(200).json({
     status: true,
     success: true,
     message: 'Provider profile saved successfully',
-    data: profile,
-    provider: profile
+    data: responseData,
+    provider: responseData
   });
 });
 
@@ -148,29 +229,84 @@ router.post('/profile', upsertProviderProfileHandler);
 router.post('/create', upsertProviderProfileHandler);
 router.post('/', upsertProviderProfileHandler);
 
-router.put('/availability', asyncHandler(async (req, res) => {
-  const { isAvailable, isOnline, userId: bodyUserId } = req.body;
-  const nextState = isAvailable !== undefined ? Boolean(isAvailable) : Boolean(isOnline);
+const handleAvailabilityUpdate = asyncHandler(async (req, res) => {
+  const {
+    isAvailable,
+    isOnline,
+    userId: bodyUserId,
+    weeklySchedule,
+    schedule,
+    sameTimeForAllDays,
+    timezone
+  } = req.body;
 
-  let resolvedUserId = req.user?._id || (bodyUserId && mongoose.Types.ObjectId.isValid(bodyUserId) ? bodyUserId : null);
+  // Multi-user data isolation: derive from verified JWT
+  let resolvedUserId = null;
+  if (req.user) {
+    const userRole = (req.user.role || '').toLowerCase();
+    const isAdmin = ['admin', 'super_admin'].includes(userRole);
+    const isProvider = userRole === 'provider' || (Array.isArray(req.user.userTypes) && req.user.userTypes.includes('provider'));
+    if (!isAdmin && !isProvider) {
+      throw ApiError.forbidden('Only service providers can manage availability schedules');
+    }
+    resolvedUserId = req.user._id;
+  } else {
+    resolvedUserId = bodyUserId && mongoose.Types.ObjectId.isValid(bodyUserId) ? bodyUserId : null;
+  }
+
   if (!resolvedUserId) {
     const firstProfile = await ProviderProfile.findOne();
     resolvedUserId = firstProfile?.userId;
   }
 
-  const profile = await ProviderProfile.findOneAndUpdate(
-    { userId: resolvedUserId },
-    { $set: { isAvailable: nextState } },
-    { new: true, upsert: true }
-  );
+  if (!resolvedUserId) {
+    throw ApiError.notFound('Provider profile not found');
+  }
+
+  let profile = await ProviderProfile.findOne({ userId: resolvedUserId });
+  if (!profile) {
+    profile = new ProviderProfile({ userId: resolvedUserId });
+  }
+
+  if (isAvailable !== undefined || isOnline !== undefined) {
+    profile.isAvailable = Boolean(isAvailable ?? isOnline);
+  }
+
+  const rawSchedule = weeklySchedule || schedule;
+  if (rawSchedule) {
+    const parsedSchedule = typeof rawSchedule === 'string' ? JSON.parse(rawSchedule) : rawSchedule;
+    profile.weeklySchedule = validateAndNormalizeWeeklySchedule(parsedSchedule);
+  }
+
+  if (sameTimeForAllDays !== undefined) {
+    profile.sameTimeForAllDays = Boolean(sameTimeForAllDays);
+  }
+
+  if (timezone) {
+    profile.timezone = String(timezone).trim();
+  }
+
+  await profile.save();
+
+  const routineSummary = profile.weeklySchedule ? generateRoutineSummary(profile.weeklySchedule) : '';
 
   res.status(200).json({
     status: true,
     success: true,
-    message: `Provider status updated to ${nextState ? 'Online' : 'Offline'}`,
-    data: { isAvailable: profile.isAvailable, isOnline: profile.isAvailable }
+    message: 'Provider availability schedule updated successfully',
+    data: {
+      providerId: profile.userId,
+      isAvailable: profile.isAvailable,
+      sameTimeForAllDays: Boolean(profile.sameTimeForAllDays),
+      timezone: profile.timezone || 'Asia/Kolkata',
+      weeklySchedule: profile.weeklySchedule || [],
+      routineSummary
+    }
   });
-}));
+});
+
+router.put('/availability', handleAvailabilityUpdate);
+router.post('/availability', handleAvailabilityUpdate);
 
 import { legacyGetKycs, legacyUpdateKyc } from '../../controllers/legacy.controller.js';
 

@@ -9,8 +9,10 @@ import Service from '../models/Service.js';
 import Coupon from '../models/Coupon.js';
 import User from '../models/User.js';
 import Payment from '../models/Payment.js';
+import ProviderProfile from '../models/ProviderProfile.js';
 import { ApiError, asyncHandler } from '../middleware/error.middleware.js';
 import { BookingStatus, PaymentStatus } from '../config/constants.js';
+import { validateBookingSchedule } from '../services/scheduleValidator.js';
 
 function resolveScheduledDate(rawDate) {
   if (!rawDate) return new Date(Date.now() + 86400000);
@@ -205,9 +207,41 @@ export const createBooking = asyncHandler(async (req, res) => {
 
   // 5. Resolve Date & Time Slot
   const resolvedDate = resolveScheduledDate(scheduledDate || appointment?.date || date);
-  const resolvedTimeSlot = scheduledTimeSlot || appointment?.timeSlot || timeSlot || '10:00 AM - 12:00 PM';
+  let resolvedTimeSlot = scheduledTimeSlot || appointment?.timeSlot || timeSlot || '10:00 AM - 12:00 PM';
   const resolvedPaymentMode = normalizePaymentMode(paymentMode || paymentMethod);
   const customerLabel = customer?.name || req.body.customerName || req.user?.fullName || '';
+
+  // Validate Schedule Against Provider Availability & Service Duration
+  const targetProviderId = service?.providerId || null;
+  if (targetProviderId) {
+    const providerProfile = await ProviderProfile.findOne({ userId: targetProviderId }).lean();
+    if (providerProfile && Array.isArray(providerProfile.weeklySchedule) && providerProfile.weeklySchedule.length > 0) {
+      const startOfDay = new Date(resolvedDate);
+      startOfDay.setHours(0, 0, 0, 0);
+      const endOfDay = new Date(resolvedDate);
+      endOfDay.setHours(23, 59, 59, 999);
+
+      const existingBookings = await Booking.find({
+        providerId: targetProviderId,
+        scheduledDate: { $gte: startOfDay, $lte: endOfDay },
+        status: { $nin: [BookingStatus.CANCELLED, BookingStatus.REJECTED] }
+      }).select('scheduledTimeSlot');
+
+      const validatedSlot = validateBookingSchedule({
+        scheduledDate: resolvedDate,
+        scheduledTimeSlot: resolvedTimeSlot,
+        service,
+        providerProfile,
+        existingBookings
+      });
+
+      if (validatedSlot && validatedSlot.formattedSlot) {
+        resolvedTimeSlot = validatedSlot.formattedSlot;
+      }
+    }
+  }
+
+  const serviceCurrency = service?.currency || 'INR';
 
   const booking = await Booking.create({
     customerId: resolvedCustomerId,
@@ -222,6 +256,7 @@ export const createBooking = asyncHandler(async (req, res) => {
     providerContact: bodyProviderContact || '+91 98260 12345',
     serviceAddress: normalizedAddress,
     amount: baseAmt,
+    currency: serviceCurrency,
     discount,
     totalAmount: finalTotal,
     couponApplied: appliedCouponCode,
@@ -255,7 +290,7 @@ export const createBooking = asyncHandler(async (req, res) => {
     taxAmount: taxAmt,
     taxName: 'GST 18%',
     amount: finalTotal,
-    currency: 'INR',
+    currency: serviceCurrency,
     status: 'completed',
     paymentMode: resolvedPaymentMode,
     method: resolvedPaymentMode,
